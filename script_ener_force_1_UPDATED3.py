@@ -1,6 +1,9 @@
 # A fully self-consistent Python implementation for fitting linear SNAP models to energies and forces using ridge regression. 
 # The pipeline handles LAMMPS sna/atom and snad/atom dumps, species-aware normalization, unit conversion, energy–force joint training, 
 # and incremental learning-curve analysis — all without a global intercept, using a single physically consistent C0 term.
+import glob
+import os
+import zipfile
 import numpy as np
 import pandas as pd
 from dataclasses import dataclass
@@ -8,6 +11,58 @@ from typing import List, Dict, Tuple, Optional
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_squared_error
 import math
+
+# ============================================================
+# Dump file lookup
+# ============================================================
+# The SNAP dump files (dump_bispec*, dump_derbispec*) referenced below by
+# bare name ship zipped up (e.g. "New folder.zip"). Resolve bare names
+# against the current directory, any extracted subfolder, or by lazily
+# unzipping the first matching *.zip found alongside this script.
+_DUMP_SEARCH_CACHE: Dict[str, str] = {}
+
+
+def _resolve_dump_path(file_path: str) -> str:
+    if os.path.isabs(file_path) or os.path.exists(file_path):
+        return file_path
+    if file_path in _DUMP_SEARCH_CACHE:
+        return _DUMP_SEARCH_CACHE[file_path]
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    search_dirs = [os.getcwd(), base_dir]
+    for d in list(search_dirs):
+        for sub in glob.glob(os.path.join(d, "*")):
+            if os.path.isdir(sub):
+                search_dirs.append(sub)
+
+    for d in search_dirs:
+        candidate = os.path.join(d, file_path)
+        if os.path.exists(candidate):
+            _DUMP_SEARCH_CACHE[file_path] = candidate
+            return candidate
+
+    for d in (os.getcwd(), base_dir):
+        for zip_path in glob.glob(os.path.join(d, "*.zip")):
+            with zipfile.ZipFile(zip_path) as zf:
+                member = next(
+                    (n for n in zf.namelist() if os.path.basename(n) == file_path),
+                    None,
+                )
+                if member is None:
+                    continue
+                extract_dir = os.path.splitext(zip_path)[0] + "_extracted"
+                out_path = os.path.join(extract_dir, file_path)
+                if not os.path.exists(out_path):
+                    os.makedirs(extract_dir, exist_ok=True)
+                    with zf.open(member) as src, open(out_path, "wb") as dst:
+                        dst.write(src.read())
+                _DUMP_SEARCH_CACHE[file_path] = out_path
+                return out_path
+
+    raise FileNotFoundError(
+        f"Could not find dump file '{file_path}' in cwd, alongside the script, "
+        "in any subfolder, or inside a sibling .zip archive."
+    )
 
 # ============================================================
 # Unit helpers
@@ -31,7 +86,7 @@ def convert_forces(forces: np.ndarray, from_units: str) -> np.ndarray:
 # Parsers for LAMMPS dumps
 # ============================================================
 def _read_dump_after_atoms(file_path: str) -> List[str]:
-    with open(file_path, "r") as f:
+    with open(_resolve_dump_path(file_path), "r") as f:
         lines = f.readlines()
     for i, line in enumerate(lines):
         if line.startswith("ITEM: ATOMS"):

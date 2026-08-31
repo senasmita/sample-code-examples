@@ -15,7 +15,31 @@ Output format (XYZ-in-.txt):
 import argparse
 import os
 import random
+import zipfile
 from typing import List, Tuple
+
+
+def resolve_traj_path(path: str) -> str:
+    """If `path` is a .zip, extract the .lammpstrj/dump member inside it next
+    to the zip (once) and return the path to the extracted file."""
+    if not path.lower().endswith(".zip"):
+        return path
+
+    with zipfile.ZipFile(path) as zf:
+        members = [n for n in zf.namelist() if not n.endswith("/")]
+        if not members:
+            raise SystemExit(f"No files found inside zip: {path}")
+        member = next(
+            (n for n in members if n.lower().endswith((".lammpstrj", ".dump"))),
+            members[0],
+        )
+        extract_dir = os.path.splitext(path)[0] + "_extracted"
+        out_path = os.path.join(extract_dir, os.path.basename(member))
+        if not os.path.exists(out_path):
+            os.makedirs(extract_dir, exist_ok=True)
+            with zf.open(member) as src, open(out_path, "wb") as dst:
+                dst.write(src.read())
+        return out_path
 
 
 def collect_frame_offsets(path: str) -> List[int]:
@@ -95,13 +119,15 @@ def write_xyz_txt(outpath: str, timestep: int, natoms: int, bounds, cols, atoms)
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("traj", help="LAMMPS trajectory file (*.lammpstrj / dump)")
+    ap.add_argument("traj", help="LAMMPS trajectory file (*.lammpstrj / dump), or a .zip containing one")
     ap.add_argument("-n", "--nframes", type=int, default=100, help="How many frames to pick")
     ap.add_argument("-o", "--outdir", default="random_geoms", help="Output directory")
     ap.add_argument("--seed", type=int, default=None, help="Random seed (for reproducibility)")
     args = ap.parse_args()
 
-    offsets = collect_frame_offsets(args.traj)
+    traj_path = resolve_traj_path(args.traj)
+
+    offsets = collect_frame_offsets(traj_path)
     total = len(offsets)
     if total == 0:
         raise SystemExit("No frames found (did you pass a valid LAMMPS dump?)")
@@ -115,7 +141,7 @@ def main():
     os.makedirs(args.outdir, exist_ok=True)
 
     for j, frame_idx in enumerate(picks, start=1):
-        timestep, natoms, bounds, cols, atoms = read_frame_at(args.traj, offsets[frame_idx])
+        timestep, natoms, bounds, cols, atoms = read_frame_at(traj_path, offsets[frame_idx])
         fname = f"geom_{j:03d}_ts{timestep}.txt"
         outpath = os.path.join(args.outdir, fname)
         write_xyz_txt(outpath, timestep, natoms, bounds, cols, atoms)
